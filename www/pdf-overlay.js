@@ -1,19 +1,17 @@
-/* Dynamic PDF rendering for MyTracker.
- * Leaflet's normal imageOverlay becomes blurry at high zoom because its PNG is fixed.
- * This layer rerenders the imported PDF with PDF.js whenever the map moves or zooms.
- */
+/* High-resolution PDF overlay for Leaflet using PDF.js */
 (function () {
   'use strict'
 
   if (typeof L === 'undefined' || typeof pdfjsLib === 'undefined') return
 
-  let pendingPdfBytes = null
+  let pdfBytesPending = null
 
-  const originalOpenPdf = window.openPdfCalibrationModal
-  if (typeof originalOpenPdf === 'function') {
+  // Keep the original PDF bytes during calibration.
+  if (typeof openPdfCalibrationModal === 'function') {
+    const originalOpenPdf = openPdfCalibrationModal
     window.openPdfCalibrationModal = async function (file) {
       const buffer = await file.arrayBuffer()
-      pendingPdfBytes = buffer.slice(0)
+      pdfBytesPending = buffer.slice(0)
       return originalOpenPdf({
         name: file.name,
         arrayBuffer: function () { return Promise.resolve(buffer.slice(0)) }
@@ -21,144 +19,140 @@
     }
   }
 
-  // The original import passes an arrayBuffer method; keep a separate copy when dbPut saves the PDF layer.
-  const originalDbPut = window.dbPut
-  if (typeof originalDbPut === 'function') {
+  // Store the original PDF bytes together with the IndexedDB layer.
+  if (typeof dbPut === 'function') {
+    const originalDbPut = dbPut
     window.dbPut = async function (store, item) {
-      if (store === 'layers' && item && item.type === 'pdf' && item.pdfData) {
-        item.pdfData.pdfBytes = pendingPdfBytes ? pendingPdfBytes.slice(0) : item.pdfData.pdfBytes
+      if (store === 'layers' && item && item.type === 'pdf' && item.pdfData && pdfBytesPending) {
+        item.pdfData.pdfBytes = pdfBytesPending.slice(0)
       }
       return originalDbPut(store, item)
     }
   }
 
-  const PDF_LAYER_CACHE = new WeakMap()
-
-  function createPdfDocument(pdfData) {
-    if (!pdfData || !pdfData.pdfBytes) return null
-    if (PDF_LAYER_CACHE.has(pdfData) && PDF_LAYER_CACHE.get(pdfData).doc) {
-      return PDF_LAYER_CACHE.get(pdfData).doc
-    }
-    const entry = PDF_LAYER_CACHE.get(pdfData) || {}
-    entry.renderId = 0
-    entry.docPromise = pdfjsLib.getDocument({ data: pdfData.pdfBytes.slice(0) }).promise
-    PDF_LAYER_CACHE.set(pdfData, entry)
-    entry.docPromise.then(doc => { entry.doc = doc }).catch(() => {})
-    return entry.docPromise
+  function computeCorners(pdfData) {
+    const p1 = pdfData.p1
+    const p2 = pdfData.p2
+    if (!p1 || !p2) return null
+    const scaleLatY = (p2.py - p1.py) !== 0 ? (p2.lat - p1.lat) / (p2.py - p1.py) : 0
+    const scaleLngX = (p2.px - p1.px) !== 0 ? (p2.lng - p1.lng) / (p2.px - p1.px) : 0
+    return [[0, 0], [pdfData.width, 0], [pdfData.width, pdfData.height], [0, pdfData.height]]
+      .map(([px, py]) => [p1.lat + scaleLatY * (py - p1.py), p1.lng + scaleLngX * (px - p1.px)])
   }
 
-  const DynamicPdfLayer = L.Layer.extend({
+  const documentCache = new WeakMap()
+  async function getPdfDocument(pdfData) {
+    if (!pdfData.pdfBytes) return null
+    let cache = documentCache.get(pdfData)
+    if (!cache) {
+      cache = { promise: pdfjsLib.getDocument({ data: pdfData.pdfBytes.slice(0) }).promise }
+      documentCache.set(pdfData, cache)
+    }
+    return cache.promise
+  }
+
+  const HighResolutionPdfLayer = L.Layer.extend({
     initialize(layer) {
       this.layer = layer
       this.pdfData = layer.pdfData
-      this._renderTimer = null
-      this._renderId = 0
+      this.renderTimer = null
+      this.renderId = 0
     },
 
     onAdd(map) {
-      this._map = map
-      this._pane = map.createPane('pdfVectorPane')
-      this._pane.style.zIndex = 430
-      this._canvas = document.createElement('canvas')
-      this._canvas.className = 'dynamic-pdf-overlay'
-      this._canvas.style.position = 'absolute'
-      this._canvas.style.pointerEvents = 'none'
-      this._canvas.style.imageRendering = 'auto'
-      this._canvas.style.transformOrigin = '0 0'
-      this._pane.appendChild(this._canvas)
-      map.on('moveend zoomend resize viewreset', this._schedule, this)
-      this._schedule()
+      this.map = map
+      this.pane = map.createPane('dynamic-pdf-pane')
+      this.pane.style.zIndex = 430
+      this.canvas = document.createElement('canvas')
+      this.canvas.className = 'dynamic-pdf-overlay'
+      this.canvas.style.position = 'absolute'
+      this.canvas.style.pointerEvents = 'none'
+      this.canvas.style.imageRendering = 'auto'
+      this.pane.appendChild(this.canvas)
+      map.on('moveend zoomend resize viewreset', this.schedule, this)
+      this.schedule()
     },
 
     onRemove(map) {
-      map.off('moveend zoomend resize viewreset', this._schedule, this)
-      clearTimeout(this._renderTimer)
-      if (this._canvas && this._canvas.parentNode) this._canvas.parentNode.removeChild(this._canvas)
+      map.off('moveend zoomend resize viewreset', this.schedule, this)
+      clearTimeout(this.renderTimer)
+      if (this.canvas && this.canvas.parentNode) this.canvas.parentNode.removeChild(this.canvas)
     },
 
-    _schedule() {
-      clearTimeout(this._renderTimer)
-      this._renderTimer = setTimeout(() => this._update(), 40)
+    schedule() {
+      clearTimeout(this.renderTimer)
+      this.renderTimer = setTimeout(() => this.render(), 35)
     },
 
-    async _update() {
-      if (!this._map || !this._canvas) return
-      const bounds = this._getBounds()
-      if (!bounds || !bounds.isValid()) return
+    async render() {
+      if (!this.map || !this.canvas) return
+      const corners = computeCorners(this.pdfData)
+      if (!corners) return
 
-      const nw = this._map.latLngToContainerPoint(bounds.getNorthWest())
-      const se = this._map.latLngToContainerPoint(bounds.getSouthEast())
+      const bounds = L.latLngBounds(corners.map(c => [c[0], c[1]]))
+      const nw = this.map.latLngToContainerPoint(bounds.getNorthWest())
+      const se = this.map.latLngToContainerPoint(bounds.getSouthEast())
       const left = Math.floor(Math.min(nw.x, se.x))
       const top = Math.floor(Math.min(nw.y, se.y))
       const width = Math.max(1, Math.ceil(Math.abs(se.x - nw.x)))
       const height = Math.max(1, Math.ceil(Math.abs(se.y - nw.y)))
 
-      this._canvas.style.left = left + 'px'
-      this._canvas.style.top = top + 'px'
-      this._canvas.style.width = width + 'px'
-      this._canvas.style.height = height + 'px'
+      this.canvas.style.left = left + 'px'
+      this.canvas.style.top = top + 'px'
+      this.canvas.style.width = width + 'px'
+      this.canvas.style.height = height + 'px'
 
-      const dpr = Math.min(2.5, Math.max(1, window.devicePixelRatio || 1))
-      this._canvas.width = Math.ceil(width * dpr)
-      this._canvas.height = Math.ceil(height * dpr)
+      const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1))
+      this.canvas.width = Math.ceil(width * dpr)
+      this.canvas.height = Math.ceil(height * dpr)
 
-      const ctx = this._canvas.getContext('2d', { alpha: true })
-      ctx && ctx.clearRect(0, 0, this._canvas.width, this._canvas.height)
+      const ctx = this.canvas.getContext('2d', { alpha: true })
+      ctx.clearRect(0, 0, this.canvas.width, this.canvas.height)
 
-      if (!this.pdfData.pdfBytes) return
-
-      const renderId = ++this._renderId
+      const renderId = ++this.renderId
       try {
-        const doc = await createPdfDocument(this.pdfData)
-        if (renderId !== this._renderId) return
-        const page = await doc.getPage(1)
-        if (renderId !== this._renderId) return
+        const pdf = await getPdfDocument(this.pdfData)
+        if (!pdf || renderId !== this.renderId) return
+        const page = await pdf.getPage(1)
+        if (renderId !== this.renderId) return
 
-        const baseViewport = page.getViewport({ scale: 1 })
-        const scale = Math.max(1, (width * dpr) / baseViewport.width)
+        const pageViewport = page.getViewport({ scale: 1 })
+        const scale = Math.max(1, (this.canvas.width * 1.15) / pageViewport.width)
         const viewport = page.getViewport({ scale })
 
-        const offscreen = document.createElement('canvas')
-        offscreen.width = Math.ceil(viewport.width)
-        offscreen.height = Math.ceil(viewport.height)
-        await page.render({ canvasContext: offscreen.getContext('2d', { alpha: true }), viewport }).promise
-        if (renderId !== this._renderId) return
+        const source = document.createElement('canvas')
+        source.width = Math.ceil(viewport.width)
+        source.height = Math.ceil(viewport.height)
+        await page.render({ canvasContext: source.getContext('2d', { alpha: true }), viewport }).promise
+        if (renderId !== this.renderId) return
 
         ctx.imageSmoothingEnabled = true
         ctx.imageSmoothingQuality = 'high'
-        ctx.drawImage(offscreen, 0, 0, this._canvas.width, this._canvas.height)
-      } catch (err) {
-        console.warn('Dynamic PDF render failed:', err)
+        ctx.drawImage(source, 0, 0, this.canvas.width, this.canvas.height)
+      } catch (error) {
+        console.warn('Gagal merender PDF dengan resolusi tinggi:', error)
       }
-    },
-
-    _getBounds() {
-      const pdf = this.pdfData
-      const p1 = pdf && pdf.p1
-      const p2 = pdf && pdf.p2
-      if (!p1 || !p2 || p1.lat == null || p2.lat == null || !pdf.width || !pdf.height) return null
-
-      const scaleLatY = (p2.py - p1.py) !== 0 ? (p2.lat - p1.lat) / (p2.py - p1.py) : 0
-      const scaleLngX = (p2.px - p1.px) !== 0 ? (p2.lng - p1.lng) / (p2.px - p1.px) : 0
-      const corners = [[0, 0], [pdf.width, 0], [pdf.width, pdf.height], [0, pdf.height]].map(([px, py]) => {
-        return [p1.lat + scaleLatY * (py - p1.py), p1.lng + scaleLngX * (px - p1.px)]
-      })
-      return L.latLngBounds(corners.map(c => [c[0], c[1]]))
     }
   })
 
-  L.dynamicPdfOverlay = function (layer) { return new DynamicPdfLayer(layer) }
+  L.highResolutionPdfOverlay = function (layer) { return new HighResolutionPdfLayer(layer) }
 
-  const originalApplyLayers = window.applyLayers
-  if (typeof originalApplyLayers === 'function') {
+  // Replace fixed PNG ImageOverlay with dynamic PDF re-rendering.
+  if (typeof applyLayers === 'function') {
+    const originalApplyLayers = applyLayers
     window.applyLayers = function () {
       originalApplyLayers()
+      if (typeof overlayLayers === 'undefined' || typeof overlayLayerInstances === 'undefined' || typeof map === 'undefined') return
+
       overlayLayers.filter(l => l.visible && l.type === 'pdf').forEach(l => {
         if (!l.pdfData || !l.pdfData.pdfBytes) return
         const old = overlayLayerInstances[l.id]
-        if (old && typeof old.removeFrom === 'function') old.removeFrom(map)
-        overlayLayerInstances[l.id] = L.dynamicPdfOverlay(l).addTo(map)
+        if (old && typeof old.remove === 'function') old.remove()
+        overlayLayerInstances[l.id] = L.highResolutionPdfOverlay(l).addTo(map)
       })
     }
   }
+
+  // Apply immediately because the app may already have restored PDF layers.
+  if (typeof applyLayers === 'function') applyLayers()
 })()
