@@ -17,6 +17,9 @@
  *  - Bytes PDF asli disimpan ke IndexedDB saat kalibrasi, sehingga
  *    render tajam tetap bekerja setelah aplikasi ditutup. Layer lama
  *    (tanpa bytes) tetap memakai PNG seperti sebelumnya.
+ *  - Bytes tertangkap dibersihkan saat modal kalibrasi dibatalkan atau
+ *    kedaluwarsa; pdfData layer yang diganti (kalibrasi ulang) otomatis
+ *    me-reset instance & cache dokumen PDF.
  *
  * File ini tidak mengubah app.js sama sekali. Integrasi lewat wrapper:
  *  - openPdfCalibrationModal -> menangkap arrayBuffer PDF asli
@@ -29,7 +32,7 @@
 
   if (typeof window === 'undefined' || typeof L === 'undefined') return
   if (window.__mytrackerPdfOverlay) return
-  window.__mytrackerPdfOverlay = 2
+  window.__mytrackerPdfOverlay = 3
 
   // --- Konstanta ---
   var DPR_CAP = 3            // batas devicePixelRatio (hemat memori)
@@ -38,6 +41,7 @@
   var SCALE_EPSILON = 0.8    // render ulang bila skala naik >= 25%
   var MARGIN_RATIO = 0.25    // margin area render di sekeliling viewport
   var DEBOUNCE_MS = 80
+  var PENDING_TTL_MS = 5 * 60 * 1000 // bytes tertangkap hangus setelah 5 menit
   var PANE_NAME = 'pdfDynamicPane'
   var PANE_Z = 350           // di atas tile dasar (200), di bawah overlay/marker
   var HAS_PDFJS = typeof pdfjsLib !== 'undefined'
@@ -46,6 +50,11 @@
   var pdfCaptureSeq = 0
   var docCache = new Map()   // layerId -> { promise, doc }
   var registry = {}          // layerId -> PdfDynamicOverlay
+
+  function clearPendingCapture() {
+    pdfCaptureSeq++
+    pendingPdfBytes = null
+  }
 
   // ------------------------------------------------------------------
   // 1) Tangkap bytes PDF asli saat kalibrasi & simpan bersama layer
@@ -60,6 +69,10 @@
           file.arrayBuffer().then(function (buf) {
             if (seq === pdfCaptureSeq && buf && buf.byteLength > 0) {
               pendingPdfBytes = buf
+              // hanguskan bila kalibrasi tidak kunjung disimpan
+              setTimeout(function () {
+                if (seq === pdfCaptureSeq) pendingPdfBytes = null
+              }, PENDING_TTL_MS)
             }
           }).catch(function () {
             if (seq === pdfCaptureSeq) pendingPdfBytes = null
@@ -69,6 +82,13 @@
       return origOpenPdf.apply(this, arguments)
     }
   }
+
+  // Modal kalibrasi ditutup tanpa menyimpan -> buang bytes tertangkap
+  // supaya tidak menempel ke layer PDF lain pada dbPut berikutnya.
+  ;['btn-cancel-pdf', 'close-pdf'].forEach(function (btnId) {
+    var btn = document.getElementById(btnId)
+    if (btn) btn.addEventListener('click', clearPendingCapture)
+  })
 
   var origDbPut = window.dbPut
   if (typeof origDbPut === 'function') {
@@ -212,8 +232,9 @@
         this._baseImg = null
       }
 
-      // pakai ulang raster terakhir bila ada (toggle layer tanpa kedip)
-      if (this._blobUrl && this._rendered) this._attachRegionImg(this._blobUrl, this._rendered, false)
+      // pakai ulang raster terakhir bila ada (toggle layer tanpa kedip);
+      // kepemilikan blob tidak diubah agar revoke tetap benar
+      if (this._blobUrl && this._rendered) this._attachRegionImg(this._blobUrl, this._rendered)
 
       this._reset()
       this._schedule(30)
@@ -266,6 +287,12 @@
     _schedule: function (ms) {
       clearTimeout(this._renderTimer)
       this._renderToken++
+      // batalkan render lama yang masih berjalan agar pan cepat tidak
+      // menumpuk pekerjaan pdf.js yang sudah tidak dipakai
+      if (this._renderTask) {
+        try { this._renderTask.cancel() } catch (e) {}
+        this._renderTask = null
+      }
       var self = this
       this._renderTimer = setTimeout(function () {
         self._renderTimer = null
@@ -321,7 +348,7 @@
       this._img = img
       this._rendered = rendered
       this._blobUrl = url
-      this._blobOwned = !!owned
+      if (typeof owned === 'boolean') this._blobOwned = !!owned
       var self = this
       img.onload = function () { self._reset() }
       img.src = url
@@ -488,6 +515,13 @@
     return !!bytes && ((bytes.byteLength || bytes.length || 0) > 0)
   }
 
+  // deteksi pdfData layer yang diganti (mis. kalibrasi ulang dengan id sama)
+  function pdfDataChanged(a, b) {
+    if (a === b) return false
+    if (!a || !b) return true
+    return a.imageUrl !== b.imageUrl || a.width !== b.width || a.height !== b.height
+  }
+
   function enhancePdfOverlays() {
     var g = getGlobals()
     if (!g.map || !g.layers || !g.instances) return
@@ -501,6 +535,18 @@
 
       var inst = registry[l.id]
       var current = g.instances[l.id]
+
+      // pdfData layer diganti (mis. kalibrasi ulang dengan id sama):
+      // buang instance & cache dokumen lama agar raster lama tidak
+      // terpakai untuk data yang sudah berubah
+      if (inst && pdfDataChanged(inst._pdfData, l.pdfData)) {
+        try { if (g.map.hasLayer(inst)) g.map.removeLayer(inst) } catch (e) {}
+        try { if (current && current !== inst && g.map.hasLayer(current)) g.map.removeLayer(current) } catch (e) {}
+        inst.destroy()
+        destroyDoc(l.id)
+        delete registry[l.id]
+        inst = null
+      }
 
       if (inst) {
         if (!g.map.hasLayer(inst)) g.map.addLayer(inst)
