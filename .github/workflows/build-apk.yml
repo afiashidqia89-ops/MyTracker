@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing release tag to upload APK to (example: v1.9.0); leave empty for artifact only'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -12,10 +17,35 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find Flutter project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t projects < <(find . -name pubspec.yaml -not -path './.git/*' -not -path '*/.dart_tool/*' -not -path '*/build/*' -print | sort)
+          if [ "${#projects[@]}" -eq 0 ]; then
+            echo 'ERROR: No pubspec.yaml found. This repository may not be a Flutter project.' >&2
+            echo 'Check the app framework and use the corresponding Android build workflow.' >&2
+            exit 1
+          fi
+          if [ "${#projects[@]}" -gt 1 ]; then
+            echo 'ERROR: Multiple Flutter projects found. Set the intended project path manually.' >&2
+            printf '%s\n' "${projects[@]}" >&2
+            exit 1
+          fi
+          project_dir="$(dirname "${projects[0]}")"
+          if [ ! -d "$project_dir/android" ]; then
+            echo "ERROR: No Android directory found in $project_dir" >&2
+            exit 1
+          fi
+          echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
+          echo "Flutter project directory: $project_dir"
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -27,24 +57,32 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          cache: true
 
       - name: Install dependencies
+        working-directory: ${{ steps.project.outputs.dir }}
         run: flutter pub get
 
       - name: Build APK
+        working-directory: ${{ steps.project.outputs.dir }}
         run: flutter build apk --release
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: MyTracker-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: ${{ steps.project.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
 
       - name: Upload APK to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          PROJECT_DIR: ${{ steps.project.outputs.dir }}
+        shell: bash
         run: |
-          gh release upload "${GITHUB_REF_NAME}" \
-            build/app/outputs/flutter-apk/app-release.apk \
-            --clobber
+          set -euo pipefail
+          tag="${RELEASE_TAG:-${GITHUB_REF_NAME}}"
+          gh release view "$tag" >/dev/null || { echo "Release $tag not found" >&2; exit 1; }
+          gh release upload "$tag" "$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk#MyTracker-${tag}.apk" --clobber
