@@ -190,9 +190,9 @@ async function openPdf(buf,name,calPts){if(!window.pdfjsLib){toast('Pustaka PDF 
 try{toast('Memuat PDF…');const u=p=>new URL(p,location.href).href,pdf=await pdfjsLib.getDocument({data:buf.slice(0),wasmUrl:u('lib/wasm/'),standardFontDataUrl:u('lib/standard_fonts/')}).promise,pg=await pdf.getPage(1),v0=pg.getViewport({scale:1}),vp=pg.getViewport({scale:Math.min(5,4096/Math.max(v0.width,v0.height))}),c=document.createElement('canvas');
 c.width=vp.width;c.height=vp.height;await pg.render({canvasContext:c.getContext('2d'),viewport:vp}).promise;
 S.vec=false;S.layers=S.layers.filter(l=>!l.tmp);S.img=c;S.mapBuf=buf;S.mapName=name;S.cal=null;S.calPts=null;cp=[];$('#mt').textContent=name;$('#cross').style.display='block';
-hrReset();S.hr={pg:pg,vp:vp,img:c,doc:pdf};
+try{hrReset();S.hr={pg:pg,vp:vp,img:c,doc:pdf}}catch(e){console.error(e)}
 if(calPts)calRestore(calPts);else{try{applyGeo(await geoPdf(buf,pg,vp))}catch(x){gd.geo='gagal: '+x.message}}
-fit();return true}catch(x){toast('Gagal membuka PDF');return false}}
+fit();return true}catch(x){console.error(x);toast('Gagal membuka PDF: '+((x&&x.message)||x));return false}}
 $('#f').onchange=async e=>{const fs=[...e.target.files];e.target.value='';if(!fs.length)return;const r=fs.find(f=>/\.(pdf|tiff?|geotiff)$/i.test(f.name));
 if(r){const buf=await r.arrayBuffer();if(await openAny(buf,r.name.replace(/\.(pdf|tiff?|geotiff)$/i,''))){await saveMap();hideHome();toast(S.cal?'Peta tersimpan untuk offline':'Peta tersimpan offline. Kalibrasi 2 titik agar GPS tampil')}return}
 try{const L=await readVector(fs);if(!L.feats.length)throw Error('tidak ada fitur peta');await openVector(L.name,L.feats,true);hideHome()}catch(x){toast('Gagal membuka: '+x.message)}};
