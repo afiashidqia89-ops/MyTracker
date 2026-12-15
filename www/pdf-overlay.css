@@ -1,3 +1,0 @@
-/* Dynamic high-resolution PDF overlay */
-.dynamic-pdf-overlay { will-change: transform; opacity: 1; }
-.leaflet-pdf-image { image-rendering: auto; }
